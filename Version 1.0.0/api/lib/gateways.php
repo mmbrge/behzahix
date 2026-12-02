@@ -18,6 +18,7 @@ function http_json(string $method, string $url, ?array $body = null, array $head
     $res = curl_exec($ch);
     $err = curl_error($ch);
     curl_close($ch);
+    $GLOBALS['bx_http_last'] = ['code' => 0, 'raw' => is_string($res) ? mb_substr($res, 0, 300) : '', 'curl' => $err];
     if ($res === false) return ['_error' => $err ?: 'network'];
     $j = json_decode($res, true);
     return is_array($j) ? $j : ['_error' => 'bad_response', '_raw' => mb_substr((string) $res, 0, 300)];
@@ -34,7 +35,9 @@ function http_form(string $url, array $fields, array $headers = [], bool $multip
     ]);
     $res = curl_exec($ch);
     $code = (int) curl_getinfo($ch, CURLINFO_HTTP_CODE);
+    $cerr = curl_error($ch);
     curl_close($ch);
+    $GLOBALS['bx_http_last'] = ['code' => $code, 'raw' => is_string($res) ? mb_substr($res, 0, 300) : '', 'curl' => $cerr];
     $j = is_string($res) ? json_decode($res, true) : null;
     return [$code, is_array($j) ? $j : []];
 }
@@ -47,7 +50,9 @@ function http_call(string $method, string $url, ?array $body, array $headers = [
     if ($body !== null) curl_setopt($ch, CURLOPT_POSTFIELDS, json_encode($body, JSON_UNESCAPED_UNICODE));
     $res = curl_exec($ch);
     $code = (int) curl_getinfo($ch, CURLINFO_HTTP_CODE);
+    $cerr = curl_error($ch);
     curl_close($ch);
+    $GLOBALS['bx_http_last'] = ['code' => $code, 'raw' => is_string($res) ? mb_substr($res, 0, 300) : '', 'curl' => $cerr];
     $j = is_string($res) ? json_decode($res, true) : null;
     return [$code, is_array($j) ? $j : []];
 }
@@ -104,11 +109,85 @@ function bnpl_items(string $purpose, array $ref, int $amount, string $title): ar
     }
     return $items;
 }
+// Short, secret-free description of the last provider answer (for logs and the admin test)
+function bnpl_detail(int $code, array $b): string
+{
+    $last = (array) ($GLOBALS['bx_http_last'] ?? []);
+    if ($code === 0) return 'اتصال برقرار نشد (timeout/شبکه)' . (!empty($last['curl']) ? ': ' . $last['curl'] : '');
+    $msg = $b['errorData']['message'] ?? $b['error_description'] ?? $b['message'] ?? $b['error'] ?? $b['result']['message'] ?? null;
+    if ($msg === null && !$b) $msg = trim((string) ($last['raw'] ?? ''));
+    if ($msg === null && $b) $msg = json_encode($b, JSON_UNESCAPED_UNICODE);
+    if (is_array($msg)) $msg = json_encode($msg, JSON_UNESCAPED_UNICODE);
+    $msg = trim(preg_replace('/\s+/', ' ', strip_tags((string) $msg)));
+    return 'HTTP ' . $code . ($msg !== '' ? ' — ' . mb_substr($msg, 0, 200) : '');
+}
+function bnpl_is_admin(): bool
+{
+    return (me()['role'] ?? '') === 'admin';
+}
+// This server's public IP (to compare with the IP SnappPay whitelisted)
+function server_public_ip(): string
+{
+    $ch = curl_init('https://api.ipify.org');
+    curl_setopt_array($ch, [CURLOPT_RETURNTRANSFER => true, CURLOPT_TIMEOUT => 5, CURLOPT_CONNECTTIMEOUT => 4]);
+    $ip = curl_exec($ch);
+    curl_close($ch);
+    return is_string($ip) && filter_var(trim($ip), FILTER_VALIDATE_IP) ? trim($ip) : 'نامشخص';
+}
+// SnappPay: is the installment option offered for this amount (Rial)? [HTTP code, body, eligible|null]
+function snapp_eligible(string $api, string $token, int $rial): array
+{
+    [$code, $b] = http_call('GET', $api . '/api/online/offer/v1/eligible?amount=' . $rial, null, ['Authorization: Bearer ' . $token]);
+    $r = (array) ($b['response'] ?? $b['data'] ?? $b);
+    return [$code, $b, $r['eligible'] ?? null];
+}
+function snapp_ok(int $code, array $b): bool
+{
+    return $code >= 200 && $code < 300 && ($b['successful'] ?? true) !== false;
+}
+function snapp_status(string $api, array $auth, string $paymentToken): string
+{
+    [$c, $b] = http_call('GET', $api . '/api/online/payment/v1/status?paymentToken=' . rawurlencode($paymentToken), null, $auth);
+    $r = (array) ($b['response'] ?? $b['data'] ?? $b);
+    return strtoupper((string) ($r['status'] ?? ''));
+}
+// Verify then settle (per SnappPay v2.1). Timeouts and failures are resolved with the status service.
+function snapp_finish(string $api, array $auth, string $pt): array
+{
+    $log = function (string $step, int $c, array $b) { error_log('[BEHIX] snapppay ' . $step . ': ' . bnpl_detail($c, $b)); };
+    [$c, $b] = http_call('POST', "$api/api/online/payment/v1/verify", ['paymentToken' => $pt], $auth);
+    if (!snapp_ok($c, $b)) {
+        $log('verify', $c, $b);
+        if ($c !== 0) return [false, null];            // rejected (not a timeout)
+        $st = snapp_status($api, $auth, $pt);           // no answer: ask for the real state
+        if ($st === 'SETTLE') return [true, $pt];
+        if ($st === 'PENDING') {
+            [$c, $b] = http_call('POST', "$api/api/online/payment/v1/verify", ['paymentToken' => $pt], $auth);
+            if (!snapp_ok($c, $b)) { $log('verify-retry', $c, $b); return [false, null]; }
+        } elseif ($st !== 'VERIFY') return [false, null];
+    }
+    $r = (array) ($b['response'] ?? $b['data'] ?? $b);
+    $ref = (string) ($r['transactionId'] ?? $pt);
+    [$sc, $sb] = http_call('POST', "$api/api/online/payment/v1/settle", ['paymentToken' => $pt], $auth);
+    if (!snapp_ok($sc, $sb)) {
+        $log('settle', $sc, $sb);
+        $st = snapp_status($api, $auth, $pt);
+        if ($st === 'VERIFY') {
+            [$sc, $sb] = http_call('POST', "$api/api/online/payment/v1/settle", ['paymentToken' => $pt], $auth);
+            if (!snapp_ok($sc, $sb)) { $log('settle-retry', $sc, $sb); return [false, null]; }
+        } elseif ($st !== 'SETTLE') return [false, null];
+    }
+    return [true, $ref];
+}
 function bnpl_oauth(string $url, array $c, bool $multipart, array $extra = []): string
 {
     [$code, $b] = http_form($url, ['grant_type' => 'password', 'username' => $c['username'] ?? '', 'password' => $c['password'] ?? ''] + $extra,
         ['Authorization: Basic ' . base64_encode(($c['clientId'] ?? '') . ':' . ($c['clientSecret'] ?? ''))], $multipart);
-    if ($code !== 200 || empty($b['access_token'])) throw new RuntimeException('bnpl_oauth');
+    if ($code !== 200 || empty($b['access_token'])) {
+        $d = bnpl_detail($code, $b);
+        error_log('[BEHIX] bnpl oauth ' . parse_url($url, PHP_URL_HOST) . ': ' . $d);
+        throw new RuntimeException('احراز هویت ناموفق: ' . $d);
+    }
     return (string) $b['access_token'];
 }
 function bnpl_api(array $c, string $default): string
@@ -147,13 +226,26 @@ function bnpl_start(string $method, int $pid, string $purpose, array $ref, int $
             'isShipmentIncluded' => false, 'isTaxIncluded' => true,
             'cartItems' => array_map(function ($it) { return ['id' => $it['id'], 'name' => $it['name'], 'count' => 1, 'amount' => $it['amount'] * 10, 'category' => $it['category'], 'commissionType' => 100]; }, $items),
         ]];
-        $body = ['amount' => $rial, 'mobile' => $mobile98, 'paymentMethodTypeDto' => $method === 'snapppay' ? 'INSTALLMENT' : 'ONLINE_CREDIT',
-            'transactionId' => 'BX' . $pid . '-' . bin2hex(random_bytes(3)), 'returnURL' => $callback, 'cartList' => $cart];
+        if ($method === 'snapppay') {
+            // The offer must be checked first (SnappPay v2.1); only an explicit "false" blocks the purchase
+            [$ec, $eb, $el] = snapp_eligible($api, $token, $rial);
+            if ($el === false) fail('پرداخت اقساطی اسنپ‌پی برای این مبلغ یا این کاربر در دسترس نیست.', 422);
+            if ($el === null) error_log('[BEHIX] snapppay eligible: ' . bnpl_detail($ec, $eb));
+            // transactionId: unique, 5-10 digits
+            $body = ['amount' => $rial, 'discountAmount' => 0, 'externalSourceAmount' => 0, 'mobile' => $mobile98,
+                'returnURL' => $callback, 'transactionId' => (string) (100000 + $pid * 1000 + random_int(0, 999)), 'cartList' => $cart];
+        } else {
+            $body = ['amount' => $rial, 'mobile' => $mobile98, 'paymentMethodTypeDto' => 'ONLINE_CREDIT',
+                'transactionId' => 'BX' . $pid . '-' . bin2hex(random_bytes(3)), 'returnURL' => $callback, 'cartList' => $cart];
+        }
         [$code, $b] = http_call('POST', "$api/api/online/payment/v1/token", $body, ['Authorization: Bearer ' . $token]);
-        $payToken = $b['response']['paymentToken'] ?? null;
-        $url = $b['response']['paymentPageUrl'] ?? null;
-        if ($code !== 200 || ($b['successful'] ?? true) === false || !$payToken || !$url) {
-            fail('درگاه اقساطی درخواست را نپذیرفت: ' . ($b['errorData']['message'] ?? $b['result']['message'] ?? 'خطای نامشخص'), 502);
+        $r = (array) ($b['response'] ?? $b['data'] ?? $b);
+        $payToken = $r['paymentToken'] ?? null;
+        $url = $r['paymentPageUrl'] ?? null;
+        if ($code < 200 || $code >= 300 || ($b['successful'] ?? true) === false || !$payToken || !$url) {
+            $d = bnpl_detail($code, $b);
+            error_log('[BEHIX] ' . $method . ' token: ' . $d . ' | returnURL=' . $callback);
+            fail('درگاه اقساطی درخواست را نپذیرفت: ' . ($b['errorData']['message'] ?? $b['result']['message'] ?? 'خطای نامشخص') . (bnpl_is_admin() ? ' [' . $d . ']' : ''), 502);
         }
         update('payments', ['authority' => mb_substr((string) $payToken, 0, 120)], 'id = ?', [$pid]);
         return $url;
@@ -208,6 +300,7 @@ function bnpl_verify(array $pay): array
             ? bnpl_oauth("$api/api/online/v1/oauth/token", $c, false, ['scope' => 'online-merchant'])
             : bnpl_oauth("$api/api/online/v1/oauth/token", $c, true);
         $auth = ['Authorization: Bearer ' . $token];
+        if ($method === 'snapppay') return snapp_finish($api, $auth, (string) $pay['authority']);
         [$code, $b] = http_call('POST', "$api/api/online/payment/v1/verify", ['paymentToken' => $pay['authority']], $auth);
         if ($code !== 200 || ($b['successful'] ?? false) !== true) return [false, null];
         if ($method === 'snapppay') {
@@ -328,7 +421,7 @@ function payment_start(int $userId, string $purpose, array $ref, int $amount, st
         try {
             return bnpl_start($driver, $id, $purpose, $ref, $amount, $description, $mobile);
         } catch (RuntimeException $e) {
-            fail('اتصال به درگاه اقساطی ناموفق بود؛ اطلاعات پذیرنده را در تنظیمات بررسی کنید.', 502);
+            fail('اتصال به درگاه اقساطی ناموفق بود؛ اطلاعات پذیرنده را در تنظیمات بررسی کنید.' . (bnpl_is_admin() ? ' [' . $e->getMessage() . ']' : ''), 502);
         }
     }
     if (isset(PAY_GATEWAYS[$driver])) {

@@ -1312,10 +1312,19 @@ function a_bnpl_test(): void
         if ($id === 'tara') { tara_login($c); done('ورود به تارا موفق بود ✅ نام کاربری و رمز درست است.'); }
         $api = bnpl_api($c, ['snapppay' => 'https://fms-gateway-staging.apps.public.teh-1.snappcloud.io', 'torobpay' => 'https://cpg.torobpay.com', 'digipay' => 'https://api.mydigipay.com'][$id]);
         $url = $id === 'digipay' ? "$api/digipay/api/oauth/token" : "$api/api/online/v1/oauth/token";
-        bnpl_oauth($url, $c, $id !== 'snapppay', $id === 'snapppay' ? ['scope' => 'online-merchant'] : []);
+        $tok = bnpl_oauth($url, $c, $id !== 'snapppay', $id === 'snapppay' ? ['scope' => 'online-merchant'] : []);
+        if ($id === 'snapppay') {
+            // Step 2: the Eligible service (also proves the server IP is whitelisted)
+            [$ec, $eb, $el] = snapp_eligible($api, $tok, 10000000);
+            $env = empty($c['apiUrl']) ? 'محیط تست (Stage)' : $api;
+            if ($ec < 200 || $ec >= 300) fail('ورود موفق بود اما سرویس Eligible خطا داد: ' . bnpl_detail($ec, $eb) . ' | آدرس: ' . $env . ' | IP خروجی سرور: ' . server_public_ip(), 502);
+            done('ورود به اسنپ‌پی و سرویس Eligible موفق بود ✅ | آدرس: ' . $env . ' | eligible=' . var_export($el, true) . ' | آدرس بازگشت: ' . base_url() . '/api/index.php?r=pay.callback');
+        }
         done('ورود به ' . BNPL_PROVIDERS[$id] . ' موفق بود ✅ اطلاعات پذیرنده درست است.');
     } catch (RuntimeException $e) {
-        fail('ورود ناموفق بود؛ Client ID، Client Secret، نام کاربری، رمز یا آدرس API را بررسی کنید.', 502);
+        $extra = '';
+        if ($id === 'snapppay') $extra = ' | آدرس: ' . (empty($c['apiUrl']) ? 'محیط تست (Stage)' : bnpl_api($c, '')) . ' | IP خروجی سرور: ' . server_public_ip();
+        fail('ورود ناموفق بود. ' . $e->getMessage() . $extra, 502);
     }
 }
 function a_sms_test(): void
