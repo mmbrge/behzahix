@@ -211,6 +211,9 @@ function base_url(): string
 function start_session(): void
 {
     if (session_status() === PHP_SESSION_ACTIVE) return;
+    // A gateway POSTs the customer back from another site, so the Lax session cookie is not sent. Starting a
+    // session here would answer with a NEW session cookie that replaces the customer's real one (= logged out).
+    if (($_GET['r'] ?? '') === 'pay.callback' && empty($_COOKIE['BXSESS'])) { $_SESSION = []; return; }
     $https = (!empty($_SERVER['HTTPS']) && $_SERVER['HTTPS'] !== 'off');
     session_name('BXSESS');
     session_set_cookie_params(['lifetime' => 60 * 60 * 24 * 30, 'path' => '/', 'secure' => $https, 'httponly' => true, 'samesite' => 'Lax']);

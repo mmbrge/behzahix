@@ -47,7 +47,7 @@ function http_call(string $method, string $url, ?array $body, array $headers = [
     $ch = curl_init($url);
     $h = array_merge(['Accept: application/json', 'Content-Type: application/json'], $headers);
     curl_setopt_array($ch, [CURLOPT_CUSTOMREQUEST => $method, CURLOPT_RETURNTRANSFER => true, CURLOPT_HTTPHEADER => $h, CURLOPT_TIMEOUT => 30, CURLOPT_CONNECTTIMEOUT => 10]);
-    if ($body !== null) curl_setopt($ch, CURLOPT_POSTFIELDS, json_encode($body, JSON_UNESCAPED_UNICODE));
+    if ($body !== null) curl_setopt($ch, CURLOPT_POSTFIELDS, json_encode($body, JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE));
     $res = curl_exec($ch);
     $code = (int) curl_getinfo($ch, CURLINFO_HTTP_CODE);
     $cerr = curl_error($ch);
@@ -141,6 +141,16 @@ function snapp_eligible(string $api, string $token, int $rial): array
     $r = (array) ($b['response'] ?? $b['data'] ?? $b);
     return [$code, $b, $r['eligible'] ?? null];
 }
+// +98912xxxxxxx from 0912…, 912…, 98912…, +98912…, 0098912… (Persian/Arabic digits too); '' if invalid
+function snapp_mobile(string $m): string
+{
+    $m = strtr($m, ['۰' => '0', '۱' => '1', '۲' => '2', '۳' => '3', '۴' => '4', '۵' => '5', '۶' => '6', '۷' => '7', '۸' => '8', '۹' => '9',
+        '٠' => '0', '١' => '1', '٢' => '2', '٣' => '3', '٤' => '4', '٥' => '5', '٦' => '6', '٧' => '7', '٨' => '8', '٩' => '9']);
+    $m = preg_replace('/[^\d+]/', '', $m);
+    $m = preg_replace('/^(\+98|0098|98)/', '', $m);
+    $m = ltrim($m, '0');
+    return preg_match('/^9\d{9}$/', $m) ? '+98' . $m : '';
+}
 function snapp_ok(int $code, array $b): bool
 {
     return $code >= 200 && $code < 300 && ($b['successful'] ?? true) !== false;
@@ -154,7 +164,7 @@ function snapp_status(string $api, array $auth, string $paymentToken): string
 // Verify then settle (per SnappPay v2.1). Timeouts and failures are resolved with the status service.
 function snapp_finish(string $api, array $auth, string $pt): array
 {
-    $log = function (string $step, int $c, array $b) { error_log('[BEHIX] snapppay ' . $step . ': ' . bnpl_detail($c, $b)); };
+    $log = function (string $step, int $c, array $b) { $GLOBALS['bx_pay_err'] = $step . ' ' . bnpl_detail($c, $b); error_log('[BEHIX] snapppay ' . $step . ': ' . bnpl_detail($c, $b)); };
     [$c, $b] = http_call('POST', "$api/api/online/payment/v1/verify", ['paymentToken' => $pt], $auth);
     if (!snapp_ok($c, $b)) {
         $log('verify', $c, $b);
@@ -227,6 +237,13 @@ function bnpl_start(string $method, int $pid, string $purpose, array $ref, int $
             'cartItems' => array_map(function ($it) { return ['id' => $it['id'], 'name' => $it['name'], 'count' => 1, 'amount' => $it['amount'] * 10, 'category' => $it['category'], 'commissionType' => 100]; }, $items),
         ]];
         if ($method === 'snapppay') {
+            // SnappPay's JSON model wants numeric ids (a value like "BX42" fails with "wrong JSON structure")
+            $cart[0]['cartId'] = (string) $pid;
+            foreach ($cart[0]['cartItems'] as $i => $ci) $cart[0]['cartItems'][$i]['id'] = preg_replace('/\D/', '', (string) $ci['id']) ?: (string) $pid;
+            $mobile98 = snapp_mobile($mobile);
+            if ($mobile98 === '') fail('برای پرداخت اقساطی، شماره موبایل معتبر (۰۹…) باید در حساب شما ثبت شده باشد.', 422);
+        }
+        if ($method === 'snapppay') {
             // The offer must be checked first (SnappPay v2.1); only an explicit "false" blocks the purchase
             [$ec, $eb, $el] = snapp_eligible($api, $token, $rial);
             if ($el === false) fail('پرداخت اقساطی اسنپ‌پی برای این مبلغ یا این کاربر در دسترس نیست.', 422);
@@ -245,7 +262,7 @@ function bnpl_start(string $method, int $pid, string $purpose, array $ref, int $
         if ($code < 200 || $code >= 300 || ($b['successful'] ?? true) === false || !$payToken || !$url) {
             $d = bnpl_detail($code, $b);
             error_log('[BEHIX] ' . $method . ' token: ' . $d . ' | returnURL=' . $callback);
-            fail('درگاه اقساطی درخواست را نپذیرفت: ' . ($b['errorData']['message'] ?? $b['result']['message'] ?? 'خطای نامشخص') . (bnpl_is_admin() ? ' [' . $d . ']' : ''), 502);
+            fail('درگاه اقساطی درخواست را نپذیرفت: ' . ($b['errorData']['message'] ?? $b['result']['message'] ?? 'خطای نامشخص') . (bnpl_is_admin() ? ' [' . $d . '] body=' . mb_substr((string) json_encode($body, JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE), 0, 900) : ''), 502);
         }
         update('payments', ['authority' => mb_substr((string) $payToken, 0, 120)], 'id = ?', [$pid]);
         return $url;
@@ -292,9 +309,9 @@ function bnpl_verify(array $pay): array
 {
     $method = $pay['driver'];
     $c = bnpl_cfg($method);
-    $in = $_REQUEST;
+    $in = $_REQUEST + input(); // form-encoded or JSON callback body
     if ($method === 'snapppay' || $method === 'torobpay') {
-        if (isset($in['state']) && strtoupper((string) $in['state']) !== 'OK') return [false, null];
+        if (isset($in['state']) && strtoupper((string) $in['state']) !== 'OK') { $GLOBALS['bx_pay_err'] = 'state=' . (string) $in['state']; return [false, null]; }
         $api = bnpl_api($c, $method === 'snapppay' ? 'https://fms-gateway-staging.apps.public.teh-1.snappcloud.io' : 'https://cpg.torobpay.com');
         $token = $method === 'snapppay'
             ? bnpl_oauth("$api/api/online/v1/oauth/token", $c, false, ['scope' => 'online-merchant'])
@@ -456,12 +473,15 @@ function payment_callback(): void
         // banks POST back (cross-site, without the session cookie); the payment id is in the URL
         try { [$ok, $refId] = gw_verify($pay['driver'], $pay); } catch (Throwable $e) { error_log('[BEHIX] verify ' . $pay['driver'] . ': ' . $e->getMessage()); $ok = false; }
     } elseif (isset(BNPL_PROVIDERS[$pay['driver']])) {
-        try { [$ok, $refId] = bnpl_verify($pay); } catch (Throwable $e) { $ok = false; }
+        try { [$ok, $refId] = bnpl_verify($pay); } catch (Throwable $e) { $ok = false; $GLOBALS['bx_pay_err'] = $e->getMessage(); error_log('[BEHIX] bnpl verify ' . $pay['driver'] . ': ' . $e->getMessage()); }
     } elseif ($pay['driver'] === 'test') {
         $ok = test_pay_allowed((int) $pay['user_id']) && ($_GET['Status'] ?? '') === 'OK' && hash_equals((string) $pay['authority'], (string) ($_GET['Authority'] ?? ''));
         $refId = 'TEST';
     }
     if (!$ok) {
+        // Keep the reason for the admin (security log) — the customer only sees a short message
+        $in = array_intersect_key($_REQUEST + input(), ['state' => 1, 'transactionId' => 1, 'amount' => 1]);
+        sec_log('pay_fail', 'pid=' . $pid . ' ' . $pay['driver'] . ' ' . ($GLOBALS['bx_pay_err'] ?? 'rejected') . ' in=' . json_encode($in, JSON_UNESCAPED_UNICODE), (int) $pay['user_id']);
         update('payments', ['status' => 'failed'], 'id = ? AND status = ?', [$pid, 'pending']);
         $back($hash, false, 'پرداخت انجام نشد یا لغو شد.');
     }
