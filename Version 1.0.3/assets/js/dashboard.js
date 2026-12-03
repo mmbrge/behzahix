@@ -707,6 +707,7 @@
       { id: "users", label: "کاربران", icon: "users", render: (p) => BXD.routes.users(p), count: () => S.users.filter((u) => u.status === "pending").length },
       { id: "catalog", label: "خدمات و محصولات", icon: "tag", render: (p) => BXD.routes.catalog(p), count: () => S.products.filter((p) => p.status === "pending").length },
       { id: "finance", label: "مالی و تسویه", icon: "wallet", render: adminFinance, count: () => S.payouts.filter((p) => p.status === "pending").length },
+      { id: "payments", perm: "finance", label: "پرداخت‌ها و روش‌ها", icon: "wallet", render: (p) => BXD.routes.payments(p) },
       { id: "tax", perm: "finance", label: "مالیات و ارزش افزوده", icon: "percent", render: (p) => BXD.routes.tax(p) },
       { id: "tickets", label: "تیکت‌ها", icon: "ticket", render: () => ticketsView(true), count: () => S.tickets.filter((t) => t.status === "open").length },
       { id: "coupons", label: "کدهای تخفیف", icon: "percent", render: () => couponsView(false) },

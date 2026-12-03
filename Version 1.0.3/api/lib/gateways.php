@@ -164,7 +164,7 @@ function snapp_status(string $api, array $auth, string $paymentToken): string
 // Verify then settle (per SnappPay v2.1). Timeouts and failures are resolved with the status service.
 function snapp_finish(string $api, array $auth, string $pt): array
 {
-    $log = function (string $step, int $c, array $b) { error_log('[BEHIX] snapppay ' . $step . ': ' . bnpl_detail($c, $b)); };
+    $log = function (string $step, int $c, array $b) { $GLOBALS['bx_pay_err'] = $step . ' ' . bnpl_detail($c, $b); error_log('[BEHIX] snapppay ' . $step . ': ' . bnpl_detail($c, $b)); };
     [$c, $b] = http_call('POST', "$api/api/online/payment/v1/verify", ['paymentToken' => $pt], $auth);
     if (!snapp_ok($c, $b)) {
         $log('verify', $c, $b);
@@ -309,9 +309,9 @@ function bnpl_verify(array $pay): array
 {
     $method = $pay['driver'];
     $c = bnpl_cfg($method);
-    $in = $_REQUEST;
+    $in = $_REQUEST + input(); // form-encoded or JSON callback body
     if ($method === 'snapppay' || $method === 'torobpay') {
-        if (isset($in['state']) && strtoupper((string) $in['state']) !== 'OK') return [false, null];
+        if (isset($in['state']) && strtoupper((string) $in['state']) !== 'OK') { $GLOBALS['bx_pay_err'] = 'state=' . (string) $in['state']; return [false, null]; }
         $api = bnpl_api($c, $method === 'snapppay' ? 'https://fms-gateway-staging.apps.public.teh-1.snappcloud.io' : 'https://cpg.torobpay.com');
         $token = $method === 'snapppay'
             ? bnpl_oauth("$api/api/online/v1/oauth/token", $c, false, ['scope' => 'online-merchant'])
@@ -459,7 +459,9 @@ function payment_callback(): void
 {
     $pid = (int) ($_GET['pid'] ?? 0);
     $pay = row('SELECT * FROM payments WHERE id = ?', [$pid]);
-    $back = function (string $hash, bool $ok, string $msg) {
+    $back = function (string $hash, bool $ok, string $msg) use ($pay) {
+        // A real payment always lands on its own result page (receipt, or retry with this / another method)
+        if ($pay) { require_once __DIR__ . '/payhub.php'; header('Location: ' . pay_result_url((int) $pay['id'])); exit; }
         header('Location: ' . base_url() . '/dashboard.html?pay=' . ($ok ? 'ok' : 'fail') . '&msg=' . rawurlencode($msg) . '#' . $hash);
         exit;
     };
@@ -473,12 +475,15 @@ function payment_callback(): void
         // banks POST back (cross-site, without the session cookie); the payment id is in the URL
         try { [$ok, $refId] = gw_verify($pay['driver'], $pay); } catch (Throwable $e) { error_log('[BEHIX] verify ' . $pay['driver'] . ': ' . $e->getMessage()); $ok = false; }
     } elseif (isset(BNPL_PROVIDERS[$pay['driver']])) {
-        try { [$ok, $refId] = bnpl_verify($pay); } catch (Throwable $e) { $ok = false; }
+        try { [$ok, $refId] = bnpl_verify($pay); } catch (Throwable $e) { $ok = false; $GLOBALS['bx_pay_err'] = $e->getMessage(); error_log('[BEHIX] bnpl verify ' . $pay['driver'] . ': ' . $e->getMessage()); }
     } elseif ($pay['driver'] === 'test') {
         $ok = test_pay_allowed((int) $pay['user_id']) && ($_GET['Status'] ?? '') === 'OK' && hash_equals((string) $pay['authority'], (string) ($_GET['Authority'] ?? ''));
         $refId = 'TEST';
     }
     if (!$ok) {
+        // Keep the reason for the admin (security log) — the customer only sees a short message
+        $in = array_intersect_key($_REQUEST + input(), ['state' => 1, 'transactionId' => 1, 'amount' => 1]);
+        sec_log('pay_fail', 'pid=' . $pid . ' ' . $pay['driver'] . ' ' . ($GLOBALS['bx_pay_err'] ?? 'rejected') . ' in=' . json_encode($in, JSON_UNESCAPED_UNICODE), (int) $pay['user_id']);
         update('payments', ['status' => 'failed'], 'id = ? AND status = ?', [$pid, 'pending']);
         $back($hash, false, 'پرداخت انجام نشد یا لغو شد.');
     }

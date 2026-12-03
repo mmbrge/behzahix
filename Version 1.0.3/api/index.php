@@ -69,7 +69,7 @@ if (($b = ip_blocked()) && $route !== 'boot') fail('دسترسی از این ا�
 // Scheduled jobs (abandoned-cart SMS…): piggyback on traffic; never blocks the request
 try { lazy_cron(($route === 'cron')); } catch (Throwable $e) { error_log('[BEHIX] cron: ' . $e->getMessage()); }
 if ($route === 'cron') out(['ok' => true]);
-$get = ['boot' => 'r_boot', 'file' => 'r_file', 'pay.callback' => 'payment_callback', 'pay.go' => 'r_pay_go', 'go' => 'r_short_go', 'invoice' => 'r_invoice'];
+$get = ['boot' => 'r_boot', 'file' => 'r_file', 'pay.callback' => 'payment_callback', 'pay.go' => 'r_pay_go', 'pay.result' => 'r_pay_result', 'go' => 'r_short_go', 'invoice' => 'r_invoice'];
 // SEO feeds (also reachable as /sitemap.xml and /robots.txt through seo.php)
 $feeds = ['feed.torob' => 'seo_feed_torob', 'feed.blog' => 'blog', 'feed.products' => 'products', 'sitemap' => 'seo_sitemap', 'robots' => 'seo_robots'];
 if (isset($feeds[$route])) {
@@ -79,6 +79,7 @@ if (isset($feeds[$route])) {
 }
 if (isset($get[$route])) {
     if ($route === 'pay.callback' || $route === 'pay.go') require_once __DIR__ . '/lib/gateways.php';
+    if ($route === 'pay.result') require_once __DIR__ . '/lib/payhub.php';
     if ($route === 'invoice') require_once __DIR__ . '/lib/invoice.php';
     $get[$route]();
     exit;
@@ -108,6 +109,7 @@ if (isset($public[$route])) {
 
 require __DIR__ . '/lib/dash.php';
 if (strpos($route, 'a.post.') === 0) require __DIR__ . '/lib/blog.php';
+if (strpos($route, 'a.pay.') === 0) require __DIR__ . '/lib/payhub.php';
 if ($route === 'dash') {
     r_dash();
     exit;

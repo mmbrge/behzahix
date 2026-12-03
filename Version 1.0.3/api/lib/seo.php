@@ -379,7 +379,7 @@ function seo_robots(): void
 {
     header('Content-Type: text/plain; charset=utf-8');
     if (!empty(setting('seo', 'noindex'))) exit("User-agent: *\nDisallow: /\n");
-    echo "User-agent: *\nAllow: /\nDisallow: /api/\nAllow: /api/index.php?r=file\nDisallow: /dashboard.html\nDisallow: /auth.html\nDisallow: /install.php\nDisallow: /*?ref=\n\nSitemap: " . seo_url('sitemap.xml') . "\n";
+    echo "User-agent: *\nAllow: /\nDisallow: /api/\nAllow: /api/index.php?r=file\nDisallow: /dashboard.html\nDisallow: /auth.html\nDisallow: /pay-result.html\nDisallow: /install.php\nDisallow: /*?ref=\n\nSitemap: " . seo_url('sitemap.xml') . "\n";
     exit;
 }
 // Torob product web service (JSON, paged)

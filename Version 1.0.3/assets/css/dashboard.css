@@ -684,3 +684,10 @@ tr.tax-neg td { color: #ef4444; }
 .st-live i { width: 7px; height: 7px; border-radius: 50%; background: #16a34a; animation: st-pulse 1.6s ease-out infinite; }
 @keyframes st-pulse { 0% { box-shadow: 0 0 0 0 rgb(22 163 74 / .6); } 100% { box-shadow: 0 0 0 8px rgb(22 163 74 / 0); } }
 @media (max-width: 640px) { .st-periods { margin-inline-start: 0; width: 100%; } .st-hours { height: 110px; gap: 2px; } }
+
+/* admin payments ledger */
+.pay-filters { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; align-items: center; }
+.pay-filters .input { min-width: 130px; flex: 1 1 130px; }
+.pay-filters .search { flex: 2 1 220px; }
+.pay-filters .pf-date { display: inline-flex; align-items: center; gap: 6px; font-size: .85rem; color: var(--muted); flex: 1 1 170px; }
+.pager { display: flex; align-items: center; justify-content: center; gap: 12px; margin-top: 14px; }
